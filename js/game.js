@@ -13,7 +13,7 @@ import { dieCut } from './paper.js?v=8';
 import { PEOPLE, CAST } from './people_art.js?v=8';
 import { ENEMY_ART, ENEMY_INFO } from './enemy_art.js?v=8';
 import * as R from './rules.js?v=8';
-import { battle, ENEMY_IMG } from './battle.js?v=8';
+import { battle, ENEMY_IMG } from './battle.js?v=9';
 import { t, STR, getLang, setLang, nameOf } from './ui.js?v=8';
 import { stage, objective, SIGNS, SIGN_AT } from './hints.js?v=8';
 
@@ -379,10 +379,14 @@ export class Game {
     for (let i = 1; i < n; i++) { let id = same ? first : pick(); if (MONEY_FOES.includes(id)) id = first; out.push(id); }
     return out;
   }
+  // the battle scene for the ground underfoot, and how often foes come there (rate 0: none)
+  sceneHere(c) {
+    if (this.map === 'world') return { rate: this.onShip ? ENCOUNTER['~'] : (ENCOUNTER[c] ?? 1 / 20), scene: this.onShip ? 'sea' : ({ f: 'forest', h: 'hill', s: 'sand', w: 'swamp', n: 'snow', b: 'bamboo' }[c] || 'grass') };
+    const M = this.M; if (!M.enc) return { rate: 0, scene: 'cave' };
+    return { rate: M.rate || 1 / 16, scene: M.scene || { forest: 'forest', fort: 'fort', sea: 'sea', tower: 'tower', tomb: 'tomb', ice: 'ice', lair: 'lair', cave: 'cave', snowpeak: 'snow', mansion: 'mansion', temple: 'temple', bamboo: 'bamboo', swamp: 'swamp', volcano: 'volcano', pagoda: 'bell' }[M.theme] || 'cave' };
+  }
   async encounter(c) {
-    let rate = 0, scene = 'grass';
-    if (this.map === 'world') { rate = this.onShip ? ENCOUNTER['~'] : (ENCOUNTER[c] ?? 1 / 20); scene = this.onShip ? 'sea' : ({ f: 'forest', h: 'hill', s: 'sand', w: 'swamp', n: 'snow', b: 'bamboo' }[c] || 'grass'); }
-    else { const M = this.M; if (!M.enc) return; rate = M.rate || 1 / 16; scene = M.scene || { forest: 'forest', fort: 'fort', sea: 'sea', tower: 'tower', tomb: 'tomb', ice: 'ice', lair: 'lair', cave: 'cave', snowpeak: 'snow', mansion: 'mansion', temple: 'temple', bamboo: 'bamboo', swamp: 'swamp', volcano: 'volcano', pagoda: 'bell' }[M.theme] || 'cave'; }
+    const { rate, scene } = this.sceneHere(c); if (!rate) return;
     if (this.encCool > 0) { this.encCool--; return; }
     if (this.noEnc || Math.random() >= rate) return;
     const ids = this.formation(this.zoneHere(c)); if (!ids) return;
@@ -723,6 +727,73 @@ export class Game {
     await this.ui.say(null, L(R.nameOf(m, 'zh') + '回頭看了好幾眼，才慢慢走進山林裡。', R.nameOf(m, 'en') + ' looks back again and again, then walks slowly into the hills.'));
   }
 
+  // ---------------------------------------------------------------- 自動練功: battles one after another, fought by themselves
+  // The local foes come at once, one battle after another, and the party fights them with the auto-battle mind
+  // (battle.js: autoCommand). A band at the top counts the battles and has a stop button (X / Esc stop too). It stops
+  // by itself when someone is down and no one can bring them back, or when strength runs low with nothing left to heal.
+  async autoTrainSetup() {
+    const ui = this.ui, { rate } = this.sceneHere(this.tile(this.x, this.y));
+    if (!rate) { await ui.say(null, L('這裡不會遇到敵人。到野外或有魔物出沒的地方再練功吧。', 'No foes come here. Train in the wilds or somewhere monsters roam.')); return false; }
+    const n = await ui.choose([['十場', '10 battles'], ['三十場', '30 battles'], ['一百場', '100 battles'], ['一直練，直到我叫停', 'Until I stop it'], STR.close], { title: L('自動練功：要打幾場？', 'Auto-train: how many battles?'), ctx: 'autoN', cls: 'tiny' });
+    if (n < 0 || n === 4) return false;
+    const r = await ui.choose([['婉拒，繼續練功', 'Decline and keep going'], ['停下來問我', 'Stop and ask me']], { title: L('有妖物想加入時：', 'When a creature wants to join:'), ctx: 'autoR', cls: 'tiny' });
+    if (r < 0) return false;
+    this.autoPlan = { max: [10, 30, 100, Infinity][n], ask: r === 1 };
+    setTimeout(() => this.autoTrain(), 0);
+    return true;
+  }
+  // between battles of the training: healing arts on whoever is under six tenths, cheapest first, while inner strength lasts
+  autoMend(team) {
+    for (let guard = 0; guard < 12; guard++) {
+      const hurt = team.filter((m) => m.hp > 0 && m.hp < R.stat(m).maxHp * 0.6).sort((a, b) => a.hp / R.stat(a).maxHp - b.hp / R.stat(b).maxHp)[0];
+      if (!hurt) return;
+      let best = null;
+      for (const m of team) if (m.hp > 0) for (const k of R.known(m)) { const S = SKILLS[k]; if (S.kind === 'heal' && S.field && m.mp >= S.mp && (!best || S.mp < best.S.mp)) best = { m, S }; }
+      if (!best) return;
+      best.m.mp -= best.S.mp; hurt.hp = Math.min(R.stat(hurt).maxHp, hurt.hp + R.rand(best.S.lo, best.S.hi));
+    }
+  }
+  async autoTrain() {
+    const P = this.autoPlan; if (!P) return; this.autoPlan = null;
+    const ui = this.ui, start = { gold: this.inv.gold, lv: this.party.map((m) => [m, m.lv]) };
+    let fought = 0, won = 0, why = '';
+    const band = document.createElement('div'); band.className = 'autotrain'; document.body.appendChild(band);
+    const stop = () => { if (!why) why = L('你叫停了。', 'You stopped it.'); };
+    band.innerHTML = '<span></span><button type="button"></button>'; band.querySelector('button').textContent = t(L('停止', 'Stop'));
+    band.querySelector('button').onclick = (e) => { e.stopPropagation(); stop(); };
+    const key = (e) => { if (e.key === 'Escape' || e.key === 'x' || e.key === 'X') stop(); };
+    addEventListener('keydown', key);
+    const show = () => { band.querySelector('span').textContent = t(L(`自動練功中　第 ${fought + 1}${P.max < Infinity ? ' / ' + P.max : ''} 場　勝 ${won}　銀兩 +${this.inv.gold - start.gold}`, `Auto-training: battle ${fought + 1}${P.max < Infinity ? ' / ' + P.max : ''}, won ${won}, silver +${this.inv.gold - start.gold}`)); };
+    const healsLeft = () => this.inv.bag.some((b) => ITEMS[b.id].battle && ITEMS[b.id].heal && !ITEMS[b.id].bun && b.n > 0) || this.party.some((m) => m.hp > 0 && R.known(m).some((k) => SKILLS[k].kind === 'heal' && m.mp >= SKILLS[k].mp));
+    const reviveLeft = () => this.inv.bag.some((b) => ITEMS[b.id].revive && b.n > 0) || this.party.some((m) => m.hp > 0 && R.known(m).some((k) => SKILLS[k].kind === 'revive' && m.mp >= SKILLS[k].mp));
+    // no walking while it trains (a stray key must not take the party through a door)
+    this.autoFight = true; this.busy++;
+    try {
+      while (fought < P.max && !why) {
+        const team = this.party.slice(0, 4);
+        if (team.some((m) => m.hp <= 0) && !reviveLeft()) { why = L('有同伴倒下了，又沒有辦法救醒。', 'Someone is down and no one can revive them.'); break; }
+        this.autoMend(team);
+        const hp = team.reduce((s, m) => s + Math.max(0, m.hp), 0) / team.reduce((s, m) => s + R.stat(m).maxHp, 0);
+        if (hp < 0.5 && !healsLeft()) { why = L('體力只剩不到三成，傷藥和內力也用完了。', 'Under a third of your strength is left, and no salves or inner strength to heal.'); break; }
+        show();
+        for (let t = 0; t < 8 && !why; t++) await sleep(100);
+        if (why) break;
+        const c = this.tile(this.x, this.y), ids = this.formation(this.zoneHere(c));
+        if (!ids) { why = L('這裡沒有敵人了。', 'There are no foes here.'); break; }
+        const res = await this.run(() => this.fight(ids, { scene: this.sceneHere(c).scene, recruit: P.ask ? undefined : false }));
+        fought++; if (res === 'win') won++;
+        if (res === 'lose') { why = L('全隊倒下了。', 'The whole party fell.'); break; }
+      }
+    } finally {
+      this.autoFight = false; this.busy--; removeEventListener('keydown', key); band.remove();
+    }
+    if (fought >= P.max && !why) why = L('練完了。', 'Done.');
+    why = t(why);
+    const ups = start.lv.filter(([m, lv]) => m.lv > lv).map(([m, lv]) => R.nameOf(m, getLang()) + ' Lv' + lv + '→' + m.lv);
+    await this.run(() => ui.say(null, t(L(`自動練功結束：${why}　打了 ${fought} 場，勝 ${won} 場，銀兩 +${this.inv.gold - start.gold}。`, `Auto-training over: ${why} ${fought} battles, ${won} won, silver +${this.inv.gold - start.gold}.`)) + (ups.length ? t(L('升級：', ' Level ups: ')) + ups.join(t(L('、', ', '))) : '')));
+    this.autosave();
+  }
+
   // ---------------------------------------------------------------- the field menu
   async menu() {
     if (this.busy || this.moving || this.mode !== 'field') return;
@@ -731,9 +802,10 @@ export class Game {
       const ui = this.ui;
       for (;;) {
         const panel = ui.panel('fieldstat', this.partyHTML());
-        const c = await ui.choose([STR.skill, STR.item, STR.equip, STR.status, STR.clue, ['隊伍', 'Party'], STR.book, STR.config, STR.save, STR.close], { cls: 'fieldmenu', ctx: 'field' });
+        const c = await ui.choose([STR.skill, STR.item, STR.equip, STR.status, STR.clue, ['隊伍', 'Party'], STR.book, ['自動練功', 'Auto-Train'], STR.config, STR.save, STR.close], { cls: 'fieldmenu', ctx: 'field' });
         panel.remove();
-        if (c < 0 || c === 9) break;
+        if (c < 0 || c === 10) break;
+        if (c === 7) { if (await this.autoTrainSetup()) { this.mode = 'field'; break; } continue; }
         if (c === 0) { if (await this.fieldSkill()) break; }
         else if (c === 1) { if (await this.itemMenu()) break; }
         else if (c === 2) await this.equipMenu();
@@ -741,8 +813,8 @@ export class Game {
         else if (c === 4) await this.clues();
         else if (c === 5) await this.orderMenu();
         else if (c === 6) await this.bestiary();
-        else if (c === 7) await this.settings();
-        else if (c === 8) await this.saveMenu();
+        else if (c === 8) await this.settings();
+        else if (c === 9) await this.saveMenu();
       }
     });
     if (this.mode === 'menu') this.mode = 'field';

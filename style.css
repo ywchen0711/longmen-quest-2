@@ -337,3 +337,7 @@ div.mpic.bust { margin-bottom: calc((var(--pz) - 1) * 56px); }
 /* the AI-painted portraits are paintings, not pixel art */
 .mpor, .bkpic img, .cemb img, .endpor img, img.mpic.por { image-rendering: auto; }
 .dfig img, .dsmall img, img.cmpdoll { object-fit: contain; image-rendering: auto; }
+
+/* 自動練功: the band across the top while the battles fight themselves */
+.autotrain { position: fixed; z-index: 60; left: 50%; top: max(8px, env(safe-area-inset-top)); transform: translateX(-50%); display: flex; gap: 12px; align-items: center; padding: 6px 8px 6px 16px; background: rgba(20,16,10,0.9); border: 2px solid #c8a868; border-radius: 20px; color: #f4e8c8; font-size: 15px; white-space: nowrap; }
+.autotrain button { font: inherit; padding: 3px 14px; border-radius: 14px; border: 1px solid #e07060; background: #5a1e18; color: #fff; cursor: pointer; }

@@ -158,6 +158,41 @@ function memberFrames(G, m) {
 
 // ======================================================================================================== battle
 // foeIds: the formation (enemy ids, in order on the page). opts: scene, music, final, noRun, recruit (false: none)
+// 自動練功: what a member does when the battle fights itself. Revive the fallen, heal the hurt (arts first, then the
+// smallest salve that will do), sweep a crowd with an art that hits them all, else strike the weakest foe. A share of
+// inner strength is kept back for healing by whoever knows how to heal.
+export function autoCommand({ a, allies, foes, inv, uAlive, artsOf, first, isBoss }) {
+  const frac = (x) => x.m.hp / R.stat(x.m).maxHp, MONa = a.m.kind === 'mon';
+  const live = allies.filter(uAlive), fallen = allies.filter((x) => !uAlive(x));
+  const arts = a.sealed ? [] : artsOf(a).filter((k) => a.m.mp >= SKILLS[k].mp);
+  const kind = (k) => SKILLS[k].kind, healer = artsOf(a).some((k) => kind(k) === 'heal' || kind(k) === 'healall');
+  const items = MONa ? [] : inv.bag.filter((b) => ITEMS[b.id].battle && b.n > 0);
+  if (fallen.length) {
+    const k = arts.find((x) => kind(x) === 'revive'); if (k) return { k: 'art', v: k, t: fallen[0] };
+    const it = items.find((b) => ITEMS[b.id].revive); if (it) return { k: 'item', v: it.id, t: fallen[0] };
+  }
+  const low = live.slice().sort((x, y) => frac(x) - frac(y))[0];
+  if (low && frac(low) < 0.45) {
+    const need = R.stat(low.m).maxHp - low.m.hp;
+    if (live.filter((x) => frac(x) < 0.6).length >= 2) { const k = arts.find((x) => kind(x) === 'healall'); if (k) return { k: 'art', v: k, t: null }; }
+    const heals = arts.filter((x) => kind(x) === 'heal').sort((x, y) => SKILLS[x].hi - SKILLS[y].hi);
+    const h = heals.find((x) => SKILLS[x].lo >= need * 0.6) || heals[heals.length - 1];
+    if (h) return { k: 'art', v: h, t: low };
+    const pots = items.filter((b) => ITEMS[b.id].heal && !ITEMS[b.id].bun).sort((x, y) => ITEMS[x.id].heal[1] - ITEMS[y.id].heal[1]);
+    const p = pots.find((b) => ITEMS[b.id].heal[0] >= need * 0.6) || pots[pots.length - 1];
+    if (p) return { k: 'item', v: p.id, t: low };
+  }
+  // everyone badly hurt and nothing to heal with: get away while it can (never from a boss)
+  const avg = live.reduce((s, x) => s + frac(x), 0) / Math.max(1, live.length);
+  if (first && !isBoss && avg < 0.3) return { k: 'run' };
+  const liveFoes = foes.filter((f) => f.hp > 0 && !f.gone && !f.fled);
+  const spare = !healer || a.m.mp >= R.stat(a.m).maxMp * 0.4;
+  if (liveFoes.length >= 3 && spare) { const k = arts.find((x) => kind(x) === 'hurtall' || kind(x) === 'hitall'); if (k) return { k: 'art', v: k, t: null }; }
+  const weakest = liveFoes.slice().sort((x, y) => x.hp - y.hp)[0];
+  if (weakest && liveFoes.length <= 2 && spare && weakest.hp > (a.m.str || 0) * 2) { const k = arts.find((x) => kind(x) === 'hurt' || kind(x) === 'hit'); if (k) return { k: 'art', v: k, t: weakest }; }
+  return weakest ? { k: 'attack', t: weakest } : { k: 'defend' };
+}
+
 export async function battle(G, foeIds, opts = {}) {
   const ui = G.ui, au = G.audio, inv = G.inv, fast = G.fast, L = getLang();
   const wait = (ms) => (fast ? Promise.resolve() : sleep(ms));
@@ -202,7 +237,7 @@ export async function battle(G, foeIds, opts = {}) {
   };
   const actBox = (a) => { for (const b of allies) b.box.classList.toggle('act', b === a); };
   const say = async (zh, en, ms = 420) => { if (ui.driver && ui.driver.onLog) ui.driver.onLog(zh); lines.push(t([zh, en])); while (lines.length > 4) lines.shift(); log.innerHTML = lines.map((l) => `<div>${l}</div>`).join(''); await wait(ms); };
-  const waitA = () => new Promise((res) => { if (ui.driver || fast) return res(); const off = G.input.push((k) => { if (k === 'A' || k === 'B') { off(); res(); } }); });
+  const waitA = () => new Promise((res) => { if (ui.driver || fast) return res(); if (G.autoFight) return setTimeout(res, 700); const off = G.input.push((k) => { if (k === 'A' || k === 'B') { off(); res(); } }); });
 
   // ---------------------------------------------------------------- layout on the stage
   const FOOT = 94;   // the foes' feet
@@ -1044,6 +1079,7 @@ export async function battle(G, foeIds, opts = {}) {
   async function command(a, first) {
     actBox(a);
     if (ui.driver && ui.driver.battle) return ui.driver.battle({ a, allies, foes, first, inv, uAlive, artsOf, isBoss });
+    if (G.autoFight) { await wait(120); return autoCommand({ a, allies, foes, inv, uAlive, artsOf, first, isBoss }); }
     for (;;) {
       const opts = [STR.attack, MON(a) ? ['絕技', 'Skills'] : STR.skill, STR.item, ['防禦', 'Defend']];
       if (first && !opts.includes(STR.run)) opts.push(STR.run);
@@ -1161,7 +1197,7 @@ export async function battle(G, foeIds, opts = {}) {
       const it = ITEMS[id], got = (G.stats.got = G.stats.got || {}); (got[f.id] = got[f.id] || {})[id] = 1;
       au.sfx('drop'); pop(t(it), 0x28, f.g.cx, f.g.cy - 8, 1);
       if (R.canAdd(inv, id)) { R.addItem(inv, id); await say(f.name + '掉落了' + it.zh + '！', f.name + ' dropped ' + it.en + '!', 520); }
-      else { await say(f.name + '掉落了' + it.zh + '，可是行囊滿了。', f.name + ' dropped ' + it.en + ', but your pack is full.', 420); await G.makeRoom(id); }
+      else { await say(f.name + '掉落了' + it.zh + '，可是行囊滿了。', f.name + ' dropped ' + it.en + ', but your pack is full.', 420); if (!G.autoFight) await G.makeRoom(id); }
     }
     for (const a of liveAllies()) {
       const ups = R.gainXp(a.m, xp);
